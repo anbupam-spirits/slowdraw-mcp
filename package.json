@@ -1,0 +1,18 @@
+{
+  "name": "slowdraw-mcp",
+  "version": "0.1.0",
+  "description": "Remote MCP server (Streamable HTTP) for The Slow Draw, deployable as a Node.js Web App on Hostinger Cloud hosting.",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "express": "^4.22.3",
+    "zod": "^4.6.7"
+  }
+}
