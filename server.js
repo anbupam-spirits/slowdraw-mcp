@@ -2,116 +2,377 @@
 // Remote MCP server over Streamable HTTP (stateless mode), built to run as a
 // Node.js "Web App" on Hostinger Cloud hosting.
 //
-// - One HTTP endpoint: POST /mcp
-// - Stateless: a fresh MCP server + transport is created per request, so it
-//   survives Hostinger putting the app to sleep when idle (cold starts are fine).
-// - Optional bearer-token auth via the MCP_API_KEY env var.
+// Exposes The Slow Draw's analytics to any MCP client (e.g. Claude) through one
+// connector URL:
+//   - Google Analytics 4   (ga4_*)
+//   - Google Search Console (gsc_*)
+//   - Microsoft Clarity     (clarity_*)
+//   - WooCommerce order lookup (get_order_status) — mock until creds are set
+//
+// Credentials come ONLY from environment variables (never committed):
+//   MCP_API_KEY        optional bearer token guarding this endpoint
+//   GOOGLE_SA_KEY_B64  base64 of a Google service-account JSON key (GA4 + GSC)
+//   GA4_PROPERTY_ID    GA4 property id            (default 529231188)
+//   GSC_SITE_URL       Search Console property    (default https://theslowdraw.com/)
+//   CLARITY_API_TOKEN  Microsoft Clarity Data Export API token
+//   WOO_URL/WOO_KEY/WOO_SECRET  WooCommerce REST API (optional)
 
 import express from "express";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
+import { google } from "googleapis";
 
 const PORT = process.env.PORT || 3000;
-const API_KEY = process.env.MCP_API_KEY || ""; // leave empty to disable auth
+const API_KEY = process.env.MCP_API_KEY || "";
 const SERVER_NAME = "slowdraw-mcp";
-const SERVER_VERSION = "0.1.0";
+const SERVER_VERSION = "0.2.0";
+
+const GA4_PROPERTY_ID = process.env.GA4_PROPERTY_ID || "529231188";
+const GSC_SITE_URL = process.env.GSC_SITE_URL || "https://theslowdraw.com/";
+const GOOGLE_SA_KEY_B64 = process.env.GOOGLE_SA_KEY_B64 || "";
+const CLARITY_API_TOKEN = process.env.CLARITY_API_TOKEN || "";
 
 // --------------------------------------------------------------------------
-// Tools
-// Build a fresh server instance per request (required for stateless mode).
+// Google auth (service account) — shared by GA4 and Search Console
+// --------------------------------------------------------------------------
+let _googleAuth = null;
+function getGoogleAuth() {
+  if (!GOOGLE_SA_KEY_B64) {
+    throw new Error(
+      "Google credentials not configured. Set GOOGLE_SA_KEY_B64 (base64 of the service-account JSON) in the environment."
+    );
+  }
+  if (!_googleAuth) {
+    let credentials;
+    try {
+      credentials = JSON.parse(Buffer.from(GOOGLE_SA_KEY_B64, "base64").toString("utf8"));
+    } catch {
+      throw new Error("GOOGLE_SA_KEY_B64 is not valid base64-encoded JSON.");
+    }
+    _googleAuth = new google.auth.GoogleAuth({
+      credentials,
+      scopes: [
+        "https://www.googleapis.com/auth/analytics.readonly",
+        "https://www.googleapis.com/auth/webmasters.readonly",
+      ],
+    });
+  }
+  return _googleAuth;
+}
+async function googleAuthClient() {
+  return await getGoogleAuth().getClient();
+}
+
+// Wrap a tool body so thrown errors become a clean MCP error result.
+async function safe(fn) {
+  try {
+    return await fn();
+  } catch (err) {
+    const msg = err?.response?.data?.error?.message || err?.message || String(err);
+    return { isError: true, content: [{ type: "text", text: `Error: ${msg}` }] };
+  }
+}
+const text = (t) => ({ content: [{ type: "text", text: t }] });
+
+// --------------------------------------------------------------------------
+// GA4 helpers
+// --------------------------------------------------------------------------
+async function ga4RunReport(requestBody) {
+  const auth = await googleAuthClient();
+  const res = await google.analyticsdata("v1beta").properties.runReport({
+    auth,
+    property: `properties/${GA4_PROPERTY_ID}`,
+    requestBody,
+  });
+  return res.data;
+}
+
+// --------------------------------------------------------------------------
+// Search Console helper
+// --------------------------------------------------------------------------
+function daysAgoISO(n) {
+  return new Date(Date.now() - n * 86400000).toISOString().slice(0, 10);
+}
+async function gscQuery(requestBody) {
+  const auth = await googleAuthClient();
+  const res = await google.searchconsole("v1").searchanalytics.query({
+    auth,
+    siteUrl: GSC_SITE_URL,
+    requestBody,
+  });
+  return res.data;
+}
+
+// --------------------------------------------------------------------------
+// Clarity helper (Data Export API — GET, Bearer token, max 3 days)
+// --------------------------------------------------------------------------
+async function clarityInsights(numOfDays, dimensions) {
+  if (!CLARITY_API_TOKEN) {
+    throw new Error(
+      "Clarity not configured. Set CLARITY_API_TOKEN (Clarity > Settings > Data Export) in the environment."
+    );
+  }
+  const url = new URL("https://www.clarity.ms/export-data/api/v1/project-live-insights");
+  url.searchParams.set("numOfDays", String(numOfDays));
+  (dimensions || []).forEach((d, i) => {
+    if (d) url.searchParams.set(`dimension${i + 1}`, d);
+  });
+  const r = await fetch(url, { headers: { Authorization: `Bearer ${CLARITY_API_TOKEN}` } });
+  const body = await r.text();
+  if (!r.ok) {
+    throw new Error(`Clarity API returned HTTP ${r.status}. ${body.slice(0, 300)}`);
+  }
+  try {
+    return JSON.parse(body);
+  } catch {
+    return body;
+  }
+}
+
+// --------------------------------------------------------------------------
+// Build the MCP server (fresh per request — required for stateless mode)
 // --------------------------------------------------------------------------
 function createMcpServer() {
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION });
 
-  // 1) ping — health/sanity check so you can confirm the server is reachable.
+  // ---- Health / demo ----
   server.registerTool(
     "ping",
-    {
-      title: "Ping",
-      description: "Health check. Returns 'pong' and the current server time.",
-      inputSchema: {},
-    },
-    async () => ({
-      content: [{ type: "text", text: `pong @ ${new Date().toISOString()}` }],
-    })
+    { title: "Ping", description: "Health check. Returns 'pong' and the server time.", inputSchema: {} },
+    async () => text(`pong @ ${new Date().toISOString()}`)
   );
 
-  // 2) add — trivial demo tool, handy to confirm argument passing works.
   server.registerTool(
     "add",
-    {
-      title: "Add numbers",
-      description: "Add two numbers and return the sum.",
-      inputSchema: { a: z.number(), b: z.number() },
-    },
-    async ({ a, b }) => ({
-      content: [{ type: "text", text: String(a + b) }],
-    })
+    { title: "Add numbers", description: "Add two numbers.", inputSchema: { a: z.number(), b: z.number() } },
+    async ({ a, b }) => text(String(a + b))
   );
 
-  // 3) get_order_status — scaffolded for The Slow Draw's WooCommerce store.
-  //    Returns mock data for now. To go live, set WOO_URL / WOO_KEY / WOO_SECRET
-  //    (WooCommerce > Settings > Advanced > REST API) and uncomment the block below.
+  // ======================= GOOGLE ANALYTICS 4 =======================
+  server.registerTool(
+    "ga4_overview",
+    {
+      title: "GA4 traffic overview",
+      description:
+        "Google Analytics 4 totals for The Slow Draw: sessions, users, new users, pageviews, avg engagement. " +
+        "Dates accept GA4 relative values (e.g. '7daysAgo', 'yesterday', 'today') or 'YYYY-MM-DD'.",
+      inputSchema: {
+        start_date: z.string().default("7daysAgo").describe("Start date, e.g. '28daysAgo' or '2026-11-01'"),
+        end_date: z.string().default("yesterday").describe("End date, e.g. 'yesterday' or '2026-11-30'"),
+      },
+    },
+    async ({ start_date, end_date }) =>
+      safe(async () => {
+        const d = await ga4RunReport({
+          dateRanges: [{ startDate: start_date, endDate: end_date }],
+          metrics: [
+            { name: "sessions" },
+            { name: "totalUsers" },
+            { name: "newUsers" },
+            { name: "screenPageViews" },
+            { name: "averageSessionDuration" },
+            { name: "bounceRate" },
+          ],
+        });
+        const v = d.rows?.[0]?.metricValues?.map((m) => m.value) || [];
+        const sec = Math.round(Number(v[4] || 0));
+        return text(
+          `GA4 overview for The Slow Draw (${start_date} -> ${end_date}):\n` +
+            `Sessions: ${v[0] ?? "-"}\nTotal users: ${v[1] ?? "-"}\nNew users: ${v[2] ?? "-"}\n` +
+            `Pageviews: ${v[3] ?? "-"}\nAvg session duration: ${sec}s\n` +
+            `Bounce rate: ${v[5] ? (Number(v[5]) * 100).toFixed(1) + "%" : "-"}`
+        );
+      })
+  );
+
+  server.registerTool(
+    "ga4_top_pages",
+    {
+      title: "GA4 top pages",
+      description: "Most-viewed pages on The Slow Draw in GA4, by pageviews.",
+      inputSchema: {
+        start_date: z.string().default("28daysAgo"),
+        end_date: z.string().default("yesterday"),
+        limit: z.number().int().min(1).max(50).default(10),
+      },
+    },
+    async ({ start_date, end_date, limit }) =>
+      safe(async () => {
+        const d = await ga4RunReport({
+          dateRanges: [{ startDate: start_date, endDate: end_date }],
+          dimensions: [{ name: "pagePath" }],
+          metrics: [{ name: "screenPageViews" }, { name: "sessions" }],
+          orderBys: [{ metric: { metricName: "screenPageViews" }, desc: true }],
+          limit,
+        });
+        const lines = (d.rows || []).map(
+          (r) => `${r.dimensionValues[0].value} — ${r.metricValues[0].value} views, ${r.metricValues[1].value} sessions`
+        );
+        return text(
+          `GA4 top pages (${start_date} -> ${end_date}):\n` + (lines.join("\n") || "No data.")
+        );
+      })
+  );
+
+  server.registerTool(
+    "ga4_traffic_sources",
+    {
+      title: "GA4 traffic sources",
+      description: "Sessions and users by default channel group (Organic, Direct, Referral, etc.) in GA4.",
+      inputSchema: {
+        start_date: z.string().default("28daysAgo"),
+        end_date: z.string().default("yesterday"),
+        limit: z.number().int().min(1).max(50).default(10),
+      },
+    },
+    async ({ start_date, end_date, limit }) =>
+      safe(async () => {
+        const d = await ga4RunReport({
+          dateRanges: [{ startDate: start_date, endDate: end_date }],
+          dimensions: [{ name: "sessionDefaultChannelGroup" }],
+          metrics: [{ name: "sessions" }, { name: "totalUsers" }],
+          orderBys: [{ metric: { metricName: "sessions" }, desc: true }],
+          limit,
+        });
+        const lines = (d.rows || []).map(
+          (r) => `${r.dimensionValues[0].value} — ${r.metricValues[0].value} sessions, ${r.metricValues[1].value} users`
+        );
+        return text(
+          `GA4 traffic by channel (${start_date} -> ${end_date}):\n` + (lines.join("\n") || "No data.")
+        );
+      })
+  );
+
+  // ======================= SEARCH CONSOLE =======================
+  server.registerTool(
+    "gsc_overview",
+    {
+      title: "Search Console overview",
+      description: "Total Google Search clicks, impressions, CTR and average position for The Slow Draw.",
+      inputSchema: { days: z.number().int().min(1).max(480).default(28) },
+    },
+    async ({ days }) =>
+      safe(async () => {
+        const d = await gscQuery({ startDate: daysAgoISO(days), endDate: daysAgoISO(1), dimensions: [] });
+        const row = d.rows?.[0];
+        if (!row) return text(`Search Console: no data for the last ${days} days.`);
+        return text(
+          `Search Console overview for The Slow Draw (last ${days} days):\n` +
+            `Clicks: ${row.clicks}\nImpressions: ${row.impressions}\n` +
+            `CTR: ${(row.ctr * 100).toFixed(1)}%\nAvg position: ${row.position.toFixed(1)}`
+        );
+      })
+  );
+
+  server.registerTool(
+    "gsc_top_queries",
+    {
+      title: "Search Console top queries",
+      description: "Top Google Search queries bringing people to The Slow Draw (clicks, impressions, CTR, position).",
+      inputSchema: {
+        days: z.number().int().min(1).max(480).default(28),
+        limit: z.number().int().min(1).max(100).default(10),
+      },
+    },
+    async ({ days, limit }) =>
+      safe(async () => {
+        const d = await gscQuery({
+          startDate: daysAgoISO(days),
+          endDate: daysAgoISO(1),
+          dimensions: ["query"],
+          rowLimit: limit,
+        });
+        const lines = (d.rows || []).map(
+          (r) =>
+            `"${r.keys[0]}" — ${r.clicks} clicks, ${r.impressions} impr, ${(r.ctr * 100).toFixed(1)}% CTR, pos ${r.position.toFixed(1)}`
+        );
+        return text(`Search Console top queries (last ${days} days):\n` + (lines.join("\n") || "No data."));
+      })
+  );
+
+  server.registerTool(
+    "gsc_top_pages",
+    {
+      title: "Search Console top pages",
+      description: "Top landing pages from Google Search for The Slow Draw.",
+      inputSchema: {
+        days: z.number().int().min(1).max(480).default(28),
+        limit: z.number().int().min(1).max(100).default(10),
+      },
+    },
+    async ({ days, limit }) =>
+      safe(async () => {
+        const d = await gscQuery({
+          startDate: daysAgoISO(days),
+          endDate: daysAgoISO(1),
+          dimensions: ["page"],
+          rowLimit: limit,
+        });
+        const lines = (d.rows || []).map(
+          (r) => `${r.keys[0]} — ${r.clicks} clicks, ${r.impressions} impr, pos ${r.position.toFixed(1)}`
+        );
+        return text(`Search Console top pages (last ${days} days):\n` + (lines.join("\n") || "No data."));
+      })
+  );
+
+  // ======================= MICROSOFT CLARITY =======================
+  server.registerTool(
+    "clarity_insights",
+    {
+      title: "Clarity insights",
+      description:
+        "Microsoft Clarity behaviour insights for The Slow Draw (sessions, engagement, scroll, dead/rage clicks, etc.). " +
+        "Note: Clarity's export API only covers the last 1-3 days and allows ~10 requests per day.",
+      inputSchema: {
+        num_days: z.number().int().min(1).max(3).default(3).describe("Days back (1-3 only)"),
+        dimension: z
+          .enum(["Browser", "Device", "Country", "OS", "Source", "Medium", "Campaign", "Channel", "URL"])
+          .optional()
+          .describe("Optional breakdown dimension"),
+      },
+    },
+    async ({ num_days, dimension }) =>
+      safe(async () => {
+        const data = await clarityInsights(num_days, dimension ? [dimension] : []);
+        const metrics = Array.isArray(data) ? data : [];
+        if (!metrics.length) return text(`Clarity: no data returned for the last ${num_days} day(s).`);
+        const parts = metrics.map((m) => {
+          const rows = (m.information || []).slice(0, 10).map((info) => JSON.stringify(info));
+          return `# ${m.metricName}\n${rows.join("\n")}`;
+        });
+        return text(
+          `Clarity insights for The Slow Draw (last ${num_days} day(s)${dimension ? ", by " + dimension : ""}):\n\n` +
+            parts.join("\n\n")
+        );
+      })
+  );
+
+  // ======================= WOOCOMMERCE (mock) =======================
   server.registerTool(
     "get_order_status",
     {
       title: "Get order status",
-      description:
-        "Look up the status of a Slow Draw order by its order ID. " +
-        "Demo data until WooCommerce credentials are wired in.",
-      inputSchema: {
-        orderId: z.string().describe("The WooCommerce order ID, e.g. '1024'"),
-      },
+      description: "Look up a Slow Draw order by ID. Demo data until WooCommerce credentials are set.",
+      inputSchema: { orderId: z.string().describe("WooCommerce order ID, e.g. '1024'") },
     },
     async ({ orderId }) => {
-      // --- LIVE VERSION (uncomment once env vars are set) -------------------
-      // const { WOO_URL, WOO_KEY, WOO_SECRET } = process.env;
-      // if (WOO_URL && WOO_KEY && WOO_SECRET) {
-      //   const auth = Buffer.from(`${WOO_KEY}:${WOO_SECRET}`).toString("base64");
-      //   const r = await fetch(
-      //     `${WOO_URL}/wp-json/wc/v3/orders/${encodeURIComponent(orderId)}`,
-      //     { headers: { Authorization: `Basic ${auth}` } }
-      //   );
-      //   if (!r.ok) {
-      //     return {
-      //       isError: true,
-      //       content: [{ type: "text", text: `Order ${orderId}: not found (HTTP ${r.status}).` }],
-      //     };
-      //   }
-      //   const o = await r.json();
-      //   return {
-      //     content: [{
-      //       type: "text",
-      //       text: `Order ${o.id}: ${o.status}. Total \u20B9${o.total}. Placed ${o.date_created}.`,
-      //     }],
-      //   };
-      // }
-      // ---------------------------------------------------------------------
-
-      const mock = {
-        id: orderId,
-        status: "shipped",
-        courier: "Delhivery",
-        tracking: "DL" + orderId + "IN",
-        total: "1770",
-      };
-      return {
-        content: [
-          {
-            type: "text",
-            text: [
-              `Order ${mock.id}`,
-              `Status:   ${mock.status}`,
-              `Courier:  ${mock.courier}`,
-              `Tracking: ${mock.tracking}`,
-              `Total:    \u20B9${mock.total}`,
-              ``,
-              `(Demo data — set WOO_URL/WOO_KEY/WOO_SECRET and uncomment the live block in server.js.)`,
-            ].join("\n"),
-          },
-        ],
-      };
+      const { WOO_URL, WOO_KEY, WOO_SECRET } = process.env;
+      if (WOO_URL && WOO_KEY && WOO_SECRET) {
+        return safe(async () => {
+          const auth = Buffer.from(`${WOO_KEY}:${WOO_SECRET}`).toString("base64");
+          const r = await fetch(`${WOO_URL}/wp-json/wc/v3/orders/${encodeURIComponent(orderId)}`, {
+            headers: { Authorization: `Basic ${auth}` },
+          });
+          if (!r.ok) return { isError: true, content: [{ type: "text", text: `Order ${orderId}: not found (HTTP ${r.status}).` }] };
+          const o = await r.json();
+          return text(`Order ${o.id}: ${o.status}. Total \u20B9${o.total}. Placed ${o.date_created}.`);
+        });
+      }
+      return text(
+        `Order ${orderId}\nStatus:   shipped\nCourier:  Delhivery\nTracking: DL${orderId}IN\nTotal:    \u20B91770\n\n` +
+          `(Demo data — set WOO_URL/WOO_KEY/WOO_SECRET to return live orders.)`
+      );
     }
   );
 
@@ -124,64 +385,45 @@ function createMcpServer() {
 const app = express();
 app.use(express.json());
 
-// Plain landing page — useful for Hostinger / uptime checks.
 app.get("/", (_req, res) => {
   res.type("text").send(`${SERVER_NAME} v${SERVER_VERSION} — MCP endpoint: POST /mcp`);
 });
 
-// Optional bearer-token auth. Disabled automatically when MCP_API_KEY is unset.
 function authorized(req, res) {
   if (!API_KEY) return true;
   const header = req.headers["authorization"] || "";
   const token = header.startsWith("Bearer ") ? header.slice(7) : "";
   if (token !== API_KEY) {
-    res.status(401).json({
-      jsonrpc: "2.0",
-      error: { code: -32001, message: "Unauthorized" },
-      id: null,
-    });
+    res.status(401).json({ jsonrpc: "2.0", error: { code: -32001, message: "Unauthorized" }, id: null });
     return false;
   }
   return true;
 }
 
-// The one MCP endpoint — stateless Streamable HTTP, JSON responses.
 app.post("/mcp", async (req, res) => {
   if (!authorized(req, res)) return;
-
   const server = createMcpServer();
   const transport = new StreamableHTTPServerTransport({
-    sessionIdGenerator: undefined, // stateless
-    enableJsonResponse: true, // return one JSON response instead of an SSE stream
+    sessionIdGenerator: undefined,
+    enableJsonResponse: true,
   });
-
   res.on("close", () => {
     transport.close();
     server.close();
   });
-
   try {
     await server.connect(transport);
     await transport.handleRequest(req, res, req.body);
   } catch (err) {
     console.error("MCP request error:", err);
     if (!res.headersSent) {
-      res.status(500).json({
-        jsonrpc: "2.0",
-        error: { code: -32603, message: "Internal server error" },
-        id: null,
-      });
+      res.status(500).json({ jsonrpc: "2.0", error: { code: -32603, message: "Internal server error" }, id: null });
     }
   }
 });
 
-// Stateless servers have no SSE stream (GET) and no session to delete (DELETE).
 const methodNotAllowed = (_req, res) =>
-  res.status(405).json({
-    jsonrpc: "2.0",
-    error: { code: -32000, message: "Method not allowed." },
-    id: null,
-  });
+  res.status(405).json({ jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed." }, id: null });
 app.get("/mcp", methodNotAllowed);
 app.delete("/mcp", methodNotAllowed);
 

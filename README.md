@@ -1,88 +1,74 @@
 # slowdraw-mcp
 
-A small **remote MCP server** (Model Context Protocol) you can add to Claude as a
-custom connector. It speaks **Streamable HTTP** in **stateless** mode, so it runs
-cleanly as a Node.js **Web App** on Hostinger Cloud hosting (which sleeps idle apps
-and wakes them on the next request).
+A **remote MCP server** (Model Context Protocol) that exposes The Slow Draw's
+analytics to any MCP client (e.g. Claude) through **one connector URL**. Speaks
+**Streamable HTTP** in **stateless** mode, so it runs cleanly as a Node.js
+**Web App** on Hostinger Cloud hosting.
 
 One endpoint: `POST /mcp`.
 
-## Tools included
+## Tools
 
-| Tool | What it does |
-|------|--------------|
-| `ping` | Health check — returns `pong` and the server time. |
-| `add` | Adds two numbers (demo of argument passing). |
-| `get_order_status` | Looks up an order by ID. Returns **mock data** until WooCommerce creds are set. |
+**Google Analytics 4**
+- `ga4_overview` — sessions, users, new users, pageviews, avg engagement, bounce rate
+- `ga4_top_pages` — most-viewed pages
+- `ga4_traffic_sources` — sessions/users by channel (Organic, Direct, Referral…)
 
-The first two prove the pipeline works end to end. `get_order_status` is the real
-template — swap in your WooCommerce credentials to make it live (see below).
+**Google Search Console**
+- `gsc_overview` — total clicks, impressions, CTR, average position
+- `gsc_top_queries` — top search queries
+- `gsc_top_pages` — top landing pages from Search
+
+**Microsoft Clarity**
+- `clarity_insights` — sessions, engagement, scroll, dead/rage clicks (last 1–3 days)
+
+**Other**
+- `get_order_status` — WooCommerce order lookup (mock until WOO_* set)
+- `ping`, `add` — health/demo
+
+## Credentials (environment variables only — never committed)
+
+| Var | For | Where to get it |
+|-----|-----|-----------------|
+| `MCP_API_KEY` | Guards this endpoint | Any long random string (recommended) |
+| `GOOGLE_SA_KEY_B64` | GA4 + Search Console | base64 of a Google service-account JSON key |
+| `GA4_PROPERTY_ID` | GA4 | Default `529231188` |
+| `GSC_SITE_URL` | Search Console | Default `https://theslowdraw.com/` |
+| `CLARITY_API_TOKEN` | Clarity | Clarity → Settings → Data Export |
+
+### Google service account (one account covers GA4 + GSC)
+1. Google Cloud Console → create/select a project.
+2. Enable **Google Analytics Data API** and **Search Console API**.
+3. IAM & Admin → Service Accounts → create one → create a **JSON key**, download it.
+4. Grant it read access to each property:
+   - **GA4:** Admin → Property Access Management → add the service-account email as **Viewer**.
+   - **Search Console:** Settings → Users and permissions → add the service-account email (Full or Restricted).
+5. Base64 the key and set it as `GOOGLE_SA_KEY_B64`:
+   - Linux: `base64 -w0 service-account.json`
+   - macOS: `base64 service-account.json | tr -d '\n'`
+
+### Clarity token
+Clarity → Settings → **Data Export** → generate an API token → set `CLARITY_API_TOKEN`.
+Note: the export API only returns the **last 1–3 days** and allows ~**10 requests/day**.
 
 ## Run locally
 
 ```bash
 npm install
-npm start
-# -> slowdraw-mcp v0.1.0 listening on :3000  (MCP: POST /mcp)
+npm start           # with a .env file (see .env.example)
+npx @modelcontextprotocol/inspector   # connect to http://localhost:3000/mcp
 ```
 
-Test it with the MCP Inspector:
+## Deploy on Hostinger Cloud
 
-```bash
-npx @modelcontextprotocol/inspector
-# connect to  http://localhost:3000/mcp  (transport: Streamable HTTP)
-```
+hPanel → Web Apps → the app is already created at your temporary domain. To update:
+re-upload the project zip (or redeploy from Git when enabled), set the env vars above
+under the app's **Environment variables**, and redeploy.
 
-Or with curl (initialize → list tools → call one):
+## Add to Claude
 
-```bash
-curl -s http://localhost:3000/mcp -H 'Content-Type: application/json' \
-  -H 'Accept: application/json, text/event-stream' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"1.0"}}}'
+Settings → Connectors → Add custom connector → `https://<your-domain>/mcp`.
+If `MCP_API_KEY` is set, add header `Authorization: Bearer <your key>`.
 
-curl -s http://localhost:3000/mcp -H 'Content-Type: application/json' \
-  -H 'Accept: application/json, text/event-stream' \
-  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add","arguments":{"a":23,"b":19}}}'
-```
-
-## Deploy on Hostinger Cloud hosting
-
-1. In **hPanel → Websites → Create → Web App** (Node.js).
-2. Source: **Import Git repository** → pick this repo, **or** upload a `.zip`.
-3. Settings:
-   - **Node version:** 20 or newer
-   - **Build command:** `npm install` (no build step needed)
-   - **Start / entry file:** `server.js` (start command `npm start`)
-4. Add environment variables (optional): `MCP_API_KEY`, and the `WOO_*` keys when you
-   wire the live tool.
-5. Deploy. Your URL will be something like `https://<yourdomain-or-subdomain>/mcp`.
-
-Point a subdomain (e.g. `mcp.theslowdraw.com`) at the app so the connector URL is tidy.
-
-## Add it to Claude
-
-Settings → **Connectors** → **Add custom connector** → enter the full URL **including the path**:
-
-```
-https://mcp.theslowdraw.com/mcp
-```
-
-If you set `MCP_API_KEY`, add a request header in the connector:
-`Authorization: Bearer <your key>`.
-
-> Claude connects from Anthropic's cloud, so the server must be public HTTPS on the
-> standard port (443). No custom ports like `:8443`.
-
-## Make `get_order_status` live
-
-1. In The Slow Draw: **WooCommerce → Settings → Advanced → REST API → Add key** (Read access).
-2. Set `WOO_URL`, `WOO_KEY`, `WOO_SECRET` as env vars.
-3. In `server.js`, uncomment the "LIVE VERSION" block inside `get_order_status`.
-4. Redeploy.
-
-## Notes
-
-- **Cold starts:** the first call after the app has been idle is a little slow while
-  Hostinger wakes it; subsequent calls are fast. A timed-out first call just needs a retry.
-- **Stateless by design:** every request is self-contained, which is what makes the
-  idle/wake behaviour safe.
+> Claude connects from Anthropic's cloud — the server must be public HTTPS on port 443.
+> Cold start: the first call after idle is a little slow while Hostinger wakes the app.
