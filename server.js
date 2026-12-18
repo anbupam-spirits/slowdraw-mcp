@@ -26,7 +26,7 @@ import { google } from "googleapis";
 const PORT = process.env.PORT || 3000;
 const API_KEY = process.env.MCP_API_KEY || "";
 const SERVER_NAME = "slowdraw-mcp";
-const SERVER_VERSION = "0.2.0";
+const SERVER_VERSION = "0.2.1";
 
 const GA4_PROPERTY_ID = process.env.GA4_PROPERTY_ID || "529231188";
 const GSC_SITE_URL = process.env.GSC_SITE_URL || "https://theslowdraw.com/";
@@ -38,17 +38,40 @@ const CLARITY_API_TOKEN = process.env.CLARITY_API_TOKEN || "";
 // --------------------------------------------------------------------------
 let _googleAuth = null;
 function getGoogleAuth() {
-  if (!GOOGLE_SA_KEY_B64) {
+  let raw = (GOOGLE_SA_KEY_B64 || "").trim();
+  if (!raw) {
     throw new Error(
       "Google credentials not configured. Set GOOGLE_SA_KEY_B64 (base64 of the service-account JSON) in the environment."
     );
   }
   if (!_googleAuth) {
-    let credentials;
-    try {
-      credentials = JSON.parse(Buffer.from(GOOGLE_SA_KEY_B64, "base64").toString("utf8"));
-    } catch {
-      throw new Error("GOOGLE_SA_KEY_B64 is not valid base64-encoded JSON.");
+    // Tolerate common paste mistakes: an accidental KEY= prefix or wrapping quotes.
+    if (raw.startsWith("GOOGLE_SA_KEY_B64=")) raw = raw.slice("GOOGLE_SA_KEY_B64=".length).trim();
+    if ((raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'"))) {
+      raw = raw.slice(1, -1).trim();
+    }
+    const tryParse = (s) => {
+      try {
+        const o = JSON.parse(s);
+        return o && typeof o === "object" ? o : null;
+      } catch {
+        return null;
+      }
+    };
+    // Accept either raw JSON or base64-encoded JSON.
+    let credentials = raw.startsWith("{") ? tryParse(raw) : null;
+    if (!credentials) credentials = tryParse(Buffer.from(raw, "base64").toString("utf8"));
+    if (!credentials) {
+      throw new Error(
+        `GOOGLE_SA_KEY_B64 could not be read as a service-account key. ` +
+          `Got length=${raw.length}, starts with "${raw.slice(0, 12)}". ` +
+          `Expected base64 (~3000+ chars, starts "eyJ0eXBl") or raw JSON (starts '{').`
+      );
+    }
+    if (!credentials.client_email || !credentials.private_key) {
+      throw new Error(
+        "Service-account JSON has no client_email/private_key — make sure you exported a KEY (JSON), not the project/config file."
+      );
     }
     _googleAuth = new google.auth.GoogleAuth({
       credentials,
