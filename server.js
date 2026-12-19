@@ -22,11 +22,14 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
 import { google } from "googleapis";
+import fs from "node:fs";
+import os from "node:os";
+import nodePath from "node:path";
 
 const PORT = process.env.PORT || 3000;
 const API_KEY = process.env.MCP_API_KEY || "";
 const SERVER_NAME = "slowdraw-mcp";
-const SERVER_VERSION = "0.3.0";
+const SERVER_VERSION = "0.3.1";
 
 const GA4_PROPERTY_ID = process.env.GA4_PROPERTY_ID || "529231188";
 const GSC_SITE_URL = process.env.GSC_SITE_URL || "https://theslowdraw.com/";
@@ -144,6 +147,44 @@ function createMcpServer() {
     "add",
     { title: "Add numbers", description: "Add two numbers.", inputSchema: { a: z.number(), b: z.number() } },
     async ({ a, b }) => text(String(a + b))
+  );
+
+  // TEMPORARY read-only diagnostic: lists directory ENTRY NAMES only (no file
+  // contents) to map what this sandboxed app can reach. Removed once the scoped
+  // file tools are designed.
+  server.registerTool(
+    "fs_probe",
+    {
+      title: "Filesystem probe (diagnostic)",
+      description: "Read-only: lists directory entry names/types/sizes (no file contents). Diagnostic only.",
+      inputSchema: {
+        path: z.string().optional().describe("Absolute path to list; defaults to the app's working directory"),
+      },
+    },
+    async ({ path }) =>
+      safe(async () => {
+        const target = path && path.length ? path : process.cwd();
+        const header = `cwd=${process.cwd()}\nhome=${os.homedir()}\ntarget=${target}\n`;
+        let dirents;
+        try {
+          dirents = fs.readdirSync(target, { withFileTypes: true });
+        } catch (e) {
+          return text(`${header}ERROR: ${e.code || ""} ${e.message}`);
+        }
+        const lines = dirents.slice(0, 300).map((d) => {
+          const kind = d.isDirectory() ? "d" : d.isSymbolicLink() ? "l" : "f";
+          let size = "";
+          if (d.isFile()) {
+            try {
+              size = ` (${fs.statSync(nodePath.join(target, d.name)).size}b)`;
+            } catch {
+              size = "";
+            }
+          }
+          return `${kind} ${d.name}${size}`;
+        });
+        return text(`${header}entries (${dirents.length}, showing ${lines.length}):\n` + lines.join("\n"));
+      })
   );
 
   // ======================= GOOGLE ANALYTICS 4 =======================
