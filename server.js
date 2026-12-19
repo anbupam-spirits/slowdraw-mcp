@@ -21,12 +21,13 @@ import express from "express";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
-import { google } from "googleapis";
+// googleapis is a heavy module — load it lazily (on first Google call) so the
+// server boots fast. Matters on Hostinger, which cold-starts the app from sleep.
 
 const PORT = process.env.PORT || 3000;
 const API_KEY = process.env.MCP_API_KEY || "";
 const SERVER_NAME = "slowdraw-mcp";
-const SERVER_VERSION = "0.3.2";
+const SERVER_VERSION = "0.3.3";
 
 const GA4_PROPERTY_ID = process.env.GA4_PROPERTY_ID || "529231188";
 const GSC_SITE_URL = process.env.GSC_SITE_URL || "https://theslowdraw.com/";
@@ -39,8 +40,17 @@ const CLARITY_API_TOKEN = process.env.CLARITY_API_TOKEN || "";
 // Google auth (OAuth 2.0 refresh token) — shared by GA4 and Search Console.
 // No service-account key needed; the refresh token is minted once via consent.
 // --------------------------------------------------------------------------
+let _googleMod = null;
+async function loadGoogle() {
+  if (!_googleMod) {
+    const mod = await import("googleapis");
+    _googleMod = mod.google;
+  }
+  return _googleMod;
+}
+
 let _googleAuth = null;
-function getGoogleAuth() {
+async function getGoogleAuth() {
   const missing = [
     !GOOGLE_CLIENT_ID && "GOOGLE_CLIENT_ID",
     !GOOGLE_CLIENT_SECRET && "GOOGLE_CLIENT_SECRET",
@@ -50,15 +60,11 @@ function getGoogleAuth() {
     throw new Error(`Google OAuth not configured. Missing env var(s): ${missing.join(", ")}.`);
   }
   if (!_googleAuth) {
+    const google = await loadGoogle();
     _googleAuth = new google.auth.OAuth2(GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET);
     _googleAuth.setCredentials({ refresh_token: GOOGLE_REFRESH_TOKEN });
   }
   return _googleAuth;
-}
-async function googleAuthClient() {
-  // The OAuth2 client can be passed directly as `auth`; googleapis refreshes
-  // the access token from the refresh token automatically.
-  return getGoogleAuth();
 }
 
 // Wrap a tool body so thrown errors become a clean MCP error result.
@@ -76,7 +82,8 @@ const text = (t) => ({ content: [{ type: "text", text: t }] });
 // GA4 helpers
 // --------------------------------------------------------------------------
 async function ga4RunReport(requestBody) {
-  const auth = await googleAuthClient();
+  const auth = await getGoogleAuth();
+  const google = await loadGoogle();
   const res = await google.analyticsdata("v1beta").properties.runReport({
     auth,
     property: `properties/${GA4_PROPERTY_ID}`,
@@ -92,7 +99,8 @@ function daysAgoISO(n) {
   return new Date(Date.now() - n * 86400000).toISOString().slice(0, 10);
 }
 async function gscQuery(requestBody) {
-  const auth = await googleAuthClient();
+  const auth = await getGoogleAuth();
+  const google = await loadGoogle();
   const res = await google.searchconsole("v1").searchanalytics.query({
     auth,
     siteUrl: GSC_SITE_URL,
